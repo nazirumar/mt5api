@@ -158,10 +158,12 @@ function getApiKey(): string | undefined {
 interface RequestOptions {
   params?: Record<string, string | number | boolean | undefined>;
   auth?: boolean;
+  method?: "GET" | "POST";
+  body?: Record<string, unknown>;
 }
 
 async function apiFetch<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { params, auth = true } = options;
+  const { params, auth = true, method = "GET", body } = options;
   const url = new URL(`${getBaseUrl()}${path}`);
 
   if (params) {
@@ -171,6 +173,7 @@ async function apiFetch<T>(path: string, options: RequestOptions = {}): Promise<
   }
 
   const headers = new Headers({ Accept: "application/json" });
+  if (body !== undefined) headers.set("Content-Type", "application/json");
 
   if (auth) {
     const apiKey = getApiKey();
@@ -186,7 +189,9 @@ async function apiFetch<T>(path: string, options: RequestOptions = {}): Promise<
   let response: Response;
   try {
     response = await fetch(url.toString(), {
+      method,
       headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
     });
   } catch (cause) {
@@ -375,6 +380,276 @@ export async function fetchMarketSnapshot(
   );
 }
 
+/* ------------------------------------------------------------------------- *
+ * Phase 20 — Data quality and feed reliability
+ *
+ * These are descriptive measurements of data usability. They are NOT trading
+ * signals, win probabilities, predictions, or expected outcomes.
+ * ------------------------------------------------------------------------- */
+
+export interface FeedHealth {
+  generated_at?: string;
+  status: string;
+  lifecycle_state: string;
+  mt5: Record<string, unknown>;
+  collector: Record<string, unknown>;
+  feed_activity: Record<string, unknown>;
+  recovery: Record<string, unknown>;
+  open_issues: Array<Record<string, unknown>>;
+  quality: Record<string, unknown>;
+  broker_clock?: Record<string, unknown>;
+  warnings: string[];
+  disclaimer?: string;
+  [key: string]: unknown;
+}
+
+export interface SymbolQuality {
+  generated_at?: string;
+  symbol: string;
+  timeframe: string;
+  lookback: number;
+  quote: Record<string, unknown>;
+  freshness: Record<string, unknown>;
+  validation: Record<string, unknown>;
+  candle_integrity: Record<string, unknown>;
+  candle_gaps: Record<string, unknown>;
+  spread: Record<string, unknown>;
+  tracker?: Record<string, unknown>;
+  quality: Record<string, unknown>;
+  warnings: string[];
+  missing_data: string[];
+  disclaimer?: string;
+  meta?: Meta;
+  [key: string]: unknown;
+}
+
+export interface ReliabilityEventRecord {
+  timestamp?: string;
+  level?: string;
+  event_id?: string;
+  event_type?: string;
+  severity?: string;
+  symbol?: string;
+  timeframe?: string;
+  status?: string;
+  reason?: string;
+  details?: Record<string, unknown>;
+  recovery?: Record<string, unknown> | null;
+  request_id?: string;
+  [key: string]: unknown;
+}
+
+export interface SymbolQualityOptions {
+  timeframe?: string;
+  lookback?: number;
+  includeCandleChecks?: boolean;
+  includeQuoteChecks?: boolean;
+  includeSpreadChecks?: boolean;
+}
+
+export interface ReliabilityEventOptions {
+  limit?: number;
+  symbol?: string;
+  severity?: string;
+  eventType?: string;
+  status?: string;
+  start?: string;
+  end?: string;
+}
+
+/** Global feed reliability status. Call from a server-side route handler. */
+export async function fetchFeedHealth(): Promise<FeedHealth> {
+  return apiFetch<FeedHealth>("/api/v1/market/feed-health");
+}
+
+/** Bounded per-symbol reliability report. Call from a server-side route handler. */
+export async function fetchSymbolQuality(
+  symbol: string,
+  options: SymbolQualityOptions = {},
+): Promise<SymbolQuality> {
+  if (!symbol.trim()) {
+    throw new MT5ApiError("A symbol is required.", "INVALID_INPUT");
+  }
+  return apiFetch<SymbolQuality>(
+    `/api/v1/market/quality/${encodeURIComponent(symbol.trim())}`,
+    {
+      params: {
+        timeframe: options.timeframe,
+        lookback: options.lookback,
+        include_candle_checks: options.includeCandleChecks,
+        include_quote_checks: options.includeQuoteChecks,
+        include_spread_checks: options.includeSpreadChecks,
+      },
+    },
+  );
+}
+
+/** Deduplicated reliability transitions from existing service events. */
+export async function fetchReliabilityEvents(
+  options: ReliabilityEventOptions = {},
+): Promise<ReliabilityEventRecord[]> {
+  return apiFetch<ReliabilityEventRecord[]>("/api/v1/market/reliability/events", {
+    params: {
+      limit: options.limit,
+      symbol: options.symbol,
+      severity: options.severity,
+      event_type: options.eventType,
+      status: options.status,
+      start: options.start,
+      end: options.end,
+    },
+  });
+}
+
+/* ------------------------------------------------------------------------- *
+ * Phase 21 — historical cache, gaps, and bounded repair
+ *
+ * `coverage_status: COMPLETE` means complete within the cached range only.
+ * The broker may have older history that has never been cached. No endpoint
+ * fabricates candles; unresolved repair jobs report what the broker returned.
+ * ------------------------------------------------------------------------- */
+
+export interface HistoricalCandlePayload {
+  result: {
+    symbol: string;
+    timeframe: string;
+    count: number;
+    limit: number;
+    candles: Candle[];
+    source: string;
+  };
+  metadata: Record<string, unknown>;
+}
+
+export interface HistoryCoverage {
+  symbol: string;
+  timeframe: string;
+  cached_candles: number;
+  earliest_cached: string;
+  latest_cached: string;
+  coverage_status: string;
+  expected_coverage: string;
+  missing_intervals: number;
+  [key: string]: unknown;
+}
+
+export interface HistoryGap {
+  gap_id: number;
+  symbol: string;
+  timeframe: string;
+  gap_start: string;
+  gap_end: string;
+  severity: string;
+  classification: string;
+  status: string;
+  [key: string]: unknown;
+}
+
+export interface RepairJob {
+  job_id: string;
+  symbol: string;
+  timeframe: string;
+  start_epoch: number;
+  end_epoch: number;
+  status: string;
+  priority: number;
+  fetched_count: number;
+  stored_count: number;
+  rejected_count: number;
+  attempts: number;
+  error?: string | null;
+  [key: string]: unknown;
+}
+
+export interface RepairRequest {
+  symbol: string;
+  timeframe: string;
+  start: string;
+  end: string;
+}
+
+export interface RepairResult {
+  job: RepairJob;
+  queued: boolean;
+  duplicate: boolean;
+}
+
+/** Cache-aware candles with Phase 21 retrieval metadata. */
+export async function fetchHistoricalCandles(
+  symbol: string,
+  options: {
+    timeframe?: string;
+    limit?: number;
+    start?: string;
+    end?: string;
+  } = {},
+): Promise<HistoricalCandlePayload> {
+  if (!symbol.trim()) throw new MT5ApiError("A symbol is required.", "INVALID_INPUT");
+  return apiFetch<HistoricalCandlePayload>(
+    `/api/v1/history/candles/${encodeURIComponent(symbol.trim())}`,
+    {
+      params: {
+        timeframe: options.timeframe,
+        limit: options.limit,
+        start: options.start,
+        end: options.end,
+      },
+    },
+  );
+}
+
+/** Per-series coverage of the persistent candle cache. */
+export async function fetchHistoryCoverage(options: {
+  symbol?: string;
+  timeframe?: string;
+} = {}): Promise<HistoryCoverage[]> {
+  return apiFetch<HistoryCoverage[]>("/api/v1/history/cache/coverage", {
+    params: { symbol: options.symbol, timeframe: options.timeframe },
+  });
+}
+
+/** Bounded cache stats and dry-run maintenance candidates. */
+export async function fetchHistoryCacheStats(dryRun = true): Promise<Record<string, unknown>> {
+  return apiFetch<Record<string, unknown>>("/api/v1/history/cache/stats", {
+    params: { dry_run: dryRun },
+  });
+}
+
+/** Persisted candle gaps with repair status. */
+export async function fetchHistoryGaps(options: {
+  symbol?: string;
+  timeframe?: string;
+  status?: string;
+  severity?: string;
+  limit?: number;
+} = {}): Promise<HistoryGap[]> {
+  return apiFetch<HistoryGap[]>("/api/v1/history/gaps", {
+    params: {
+      symbol: options.symbol,
+      timeframe: options.timeframe,
+      status: options.status,
+      severity: options.severity,
+      limit: options.limit,
+    },
+  });
+}
+
+/** Request a bounded MT5-only repair job. Call from a server-side route handler. */
+export async function requestHistoryRepair(request: RepairRequest): Promise<RepairResult> {
+  if (!request.symbol.trim()) {
+    throw new MT5ApiError("A symbol is required.", "INVALID_INPUT");
+  }
+  return apiFetch<RepairResult>("/api/v1/history/repair", {
+    method: "POST",
+    body: { ...request, symbol: request.symbol.trim() },
+  });
+}
+
+/** Sanitized status for one repair job. */
+export async function fetchHistoryRepairJob(jobId: string): Promise<RepairJob> {
+  return apiFetch<RepairJob>(`/api/v1/history/repair/${encodeURIComponent(jobId)}`);
+}
+
 function toWebSocketBase(baseUrl: string): string {
   const url = new URL(baseUrl);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -395,7 +670,14 @@ export interface MarketSocketOptions {
   apiKey?: string;
   /** Optional completed-candle subscriptions. */
   candles?: Array<{ symbol: string; timeframe: string }>;
+  /**
+   * Opt in to low-frequency reliability events. Default false: quote/candle
+   * subscribers do not receive reliability frames unless they ask for them.
+   */
+  reliability?: boolean;
   onQuote: (quote: Quote, message: QuoteMessage) => void;
+  /** Called only when `reliability` is true. Data is descriptive, not a signal. */
+  onReliabilityEvent?: (event: ReliabilityEventRecord, message: MarketSocketMessage) => void;
   onStatus: (status: string, message?: MarketSocketMessage) => void;
   onError: (error: Error, message?: MarketSocketMessage) => void;
   pingIntervalMs?: number;
@@ -411,8 +693,10 @@ export interface MarketSocketHandle {
  * Create an auto-reconnecting market WebSocket client.
  *
  * Server message types: auth_required, authenticated, welcome, subscribed,
- * subscribed_candles, unsubscribed, quote, candle, connection, heartbeat,
- * pong, error. Payloads arrive inside `data`.
+ * subscribed_candles, unsubscribed, quote, candle, reliability_event,
+ * reliability_subscribed, reliability_unsubscribed, connection, heartbeat,
+ * pong, error. Payloads arrive inside `data`. Reliability frames require the
+ * `reliability: true` option and are never sent to ordinary subscribers.
  */
 export function createMarketSocket(options: MarketSocketOptions): MarketSocketHandle {
   const apiKey = options.apiKey || getApiKey();
@@ -435,6 +719,7 @@ export function createMarketSocket(options: MarketSocketOptions): MarketSocketHa
   let authenticated = false;
   let subscribed = false;
   let candleSubscribed = false;
+  let reliabilitySubscribed = false;
   let reconnectTimer: number | undefined;
   let pingTimer: number | undefined;
   let backoffMs = initialBackoffMs;
@@ -475,6 +760,18 @@ export function createMarketSocket(options: MarketSocketOptions): MarketSocketHa
     }
   };
 
+  const subscribeReliability = (): void => {
+    if (options.reliability && send({ action: "subscribe_reliability" })) {
+      reliabilitySubscribed = true;
+    }
+  };
+
+  const unsubscribeReliability = (): void => {
+    if (reliabilitySubscribed && send({ action: "unsubscribe_reliability" })) {
+      reliabilitySubscribed = false;
+    }
+  };
+
   const unsubscribe = (): void => {
     if (subscribed && send({ action: "unsubscribe", symbols: options.symbols })) {
       subscribed = false;
@@ -497,6 +794,7 @@ export function createMarketSocket(options: MarketSocketOptions): MarketSocketHa
         options.onStatus("welcome", message);
         if (!subscribed) subscribe();
         if (!candleSubscribed) subscribeCandles();
+        if (!reliabilitySubscribed) subscribeReliability();
         break;
       case "subscribed":
         subscribed = true;
@@ -505,6 +803,14 @@ export function createMarketSocket(options: MarketSocketOptions): MarketSocketHa
       case "subscribed_candles":
         candleSubscribed = true;
         options.onStatus("subscribed_candles", message);
+        break;
+      case "reliability_subscribed":
+        reliabilitySubscribed = Boolean(message.data?.enabled);
+        options.onStatus("reliability_subscribed", message);
+        break;
+      case "reliability_unsubscribed":
+        reliabilitySubscribed = false;
+        options.onStatus("reliability_unsubscribed", message);
         break;
       case "unsubscribed":
         subscribed = false;
@@ -515,6 +821,9 @@ export function createMarketSocket(options: MarketSocketOptions): MarketSocketHa
         break;
       case "candle":
         options.onStatus("candle", message);
+        break;
+      case "reliability_event":
+        options.onReliabilityEvent?.(message.data as ReliabilityEventRecord, message);
         break;
       case "connection":
         options.onStatus(message.data?.status || "connection", message);
@@ -567,6 +876,7 @@ export function createMarketSocket(options: MarketSocketOptions): MarketSocketHa
       authenticated = false;
       subscribed = false;
       candleSubscribed = false;
+      reliabilitySubscribed = false;
       options.onStatus("connected");
 
       if (pingTimer !== undefined) window.clearInterval(pingTimer);
@@ -612,6 +922,7 @@ export function createMarketSocket(options: MarketSocketOptions): MarketSocketHa
       clearTimers();
       unsubscribe();
       unsubscribeCandles();
+      unsubscribeReliability();
       if (ws) {
         ws.close(1000, "client shutdown");
         ws = null;

@@ -104,6 +104,8 @@ class MT5MarketDataClient:
         *,
         params: dict[str, Any] | None = None,
         auth: bool = True,
+        method: str = "GET",
+        payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         headers = {"Accept": "application/json"}
@@ -114,18 +116,22 @@ class MT5MarketDataClient:
         try:
             if _USING_HTTPX:
                 with _http.Client(timeout=self.timeout) as client:
-                    response = client.get(url, headers=headers, params=params)
+                    response = client.request(
+                        method, url, headers=headers, params=params, json=payload
+                    )
                     status_code = response.status_code
-                    payload = response.json()
+                    response_payload = response.json()
             else:
-                response = _http.get(
+                response = _http.request(
+                    method,
                     url,
                     headers=headers,
                     params=params,
+                    json=payload,
                     timeout=self.timeout,
                 )
                 status_code = response.status_code
-                payload = response.json()
+                response_payload = response.json()
         except Exception as exc:
             if self._looks_like_connection_error(exc):
                 raise MT5ConnectionError(
@@ -134,14 +140,14 @@ class MT5MarketDataClient:
                 ) from exc
             raise MT5ClientError(f"Request to {url} failed: {exc}") from exc
 
-        if not isinstance(payload, dict):
+        if not isinstance(response_payload, dict):
             raise MT5ClientError(
                 f"Unexpected response from {url}: expected a JSON object, got "
-                f"{type(payload).__name__}."
+                f"{type(response_payload).__name__}."
             )
 
-        if payload.get("success") is False:
-            error = payload.get("error") or {}
+        if response_payload.get("success") is False:
+            error = response_payload.get("error") or {}
             raise APIError(
                 code=str(error.get("code", "UNKNOWN_ERROR")),
                 message=str(error.get("message", "API request failed")),
@@ -149,11 +155,11 @@ class MT5MarketDataClient:
                 status_code=status_code,
             )
 
-        if "success" in payload:
-            return payload
+        if "success" in response_payload:
+            return response_payload
 
         # Tolerate a plain JSON response while keeping the documented envelope.
-        return {"success": True, "data": payload, "meta": {}}
+        return {"success": True, "data": response_payload, "meta": {}}
 
     @staticmethod
     def _looks_like_connection_error(exc: Exception) -> bool:
@@ -220,6 +226,89 @@ class MT5MarketDataClient:
             params["end"] = end
         safe = url_quote(symbol, safe="")
         return self._data(self._request(f"/api/v1/candles/{safe}", params=params))
+
+    # ------------------------------------------------------------------
+    # Phase 21 — historical cache, gaps, and bounded repair
+    # ------------------------------------------------------------------
+    def history_candles(
+        self,
+        symbol: str,
+        timeframe: str = "M5",
+        limit: int | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> Any:
+        """Get candles plus bounded cache metadata (never fabricated candles)."""
+        params: dict[str, Any] = {"timeframe": timeframe}
+        for key, value in (("limit", limit), ("start", start), ("end", end)):
+            if value is not None:
+                params[key] = value
+        safe = url_quote(symbol, safe="")
+        return self._data(self._request(f"/api/v1/history/candles/{safe}", params=params))
+
+    def history_coverage(
+        self, symbol: str | None = None, timeframe: str | None = None
+    ) -> Any:
+        """Get per-series coverage metadata for the persistent candle cache."""
+        params = {
+            key: value
+            for key, value in (("symbol", symbol), ("timeframe", timeframe))
+            if value is not None
+        }
+        return self._data(self._request("/api/v1/history/cache/coverage", params=params))
+
+    def history_cache_stats(self, dry_run: bool = True) -> Any:
+        """Get bounded cache/repair diagnostics; cleanup is dry-run by default."""
+        return self._data(
+            self._request(
+                "/api/v1/history/cache/stats", params={"dry_run": str(dry_run).lower()}
+            )
+        )
+
+    def history_gaps(
+        self,
+        *,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+        status: str | None = None,
+        severity: str | None = None,
+        limit: int | None = None,
+    ) -> Any:
+        """Get persisted suspected gaps with repair status."""
+        params = {
+            key: value
+            for key, value in (
+                ("symbol", symbol),
+                ("timeframe", timeframe),
+                ("status", status),
+                ("severity", severity),
+                ("limit", limit),
+            )
+            if value is not None
+        }
+        return self._data(self._request("/api/v1/history/gaps", params=params))
+
+    def request_history_repair(
+        self, symbol: str, timeframe: str, start: str, end: str
+    ) -> Any:
+        """Create a bounded repair job; returns job metadata without blocking."""
+        return self._data(
+            self._request(
+                "/api/v1/history/repair",
+                method="POST",
+                payload={
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                    "start": start,
+                    "end": end,
+                },
+            )
+        )
+
+    def history_repair_status(self, job_id: str) -> Any:
+        """Get sanitized status for one repair job."""
+        safe = url_quote(job_id, safe="")
+        return self._data(self._request(f"/api/v1/history/repair/{safe}"))
 
     def ticks(
         self,
@@ -307,6 +396,65 @@ class MT5MarketDataClient:
         safe = url_quote(symbol, safe="")
         return self._data(self._request(f"/api/v1/market/snapshot/{safe}", params=params))
 
+    def feed_health(self) -> Any:
+        """Get global, deterministic feed reliability status.
+
+        Reliability grades describe data usability only; they are not signals.
+        """
+        return self._data(self._request("/api/v1/market/feed-health"))
+
+    def symbol_quality(
+        self,
+        symbol: str,
+        *,
+        timeframe: str | None = None,
+        lookback: int | None = None,
+        include_candle_checks: bool = True,
+        include_quote_checks: bool = True,
+        include_spread_checks: bool = True,
+    ) -> Any:
+        """Get bounded per-symbol freshness, integrity, spread, and quality."""
+        params: dict[str, Any] = {
+            "timeframe": timeframe,
+            "lookback": lookback,
+            "include_candle_checks": include_candle_checks,
+            "include_quote_checks": include_quote_checks,
+            "include_spread_checks": include_spread_checks,
+        }
+        params = {
+            key: (str(value).lower() if isinstance(value, bool) else value)
+            for key, value in params.items()
+            if value is not None
+        }
+        safe = url_quote(symbol, safe="")
+        return self._data(self._request(f"/api/v1/market/quality/{safe}", params=params))
+
+    def reliability_events(
+        self,
+        *,
+        limit: int | None = None,
+        symbol: str | None = None,
+        severity: str | None = None,
+        event_type: str | None = None,
+        status: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> Any:
+        """Get deduplicated reliability transitions from existing service events."""
+        params: dict[str, Any] = {
+            "limit": limit,
+            "symbol": symbol,
+            "severity": severity,
+            "event_type": event_type,
+            "status": status,
+            "start": start,
+            "end": end,
+        }
+        params = {key: value for key, value in params.items() if value is not None}
+        return self._data(
+            self._request("/api/v1/market/reliability/events", params=params)
+        )
+
 
 def _items(data: Any) -> list[Any]:
     """Extract a list from common response shapes without assuming field names."""
@@ -356,6 +504,16 @@ def main() -> int:
             print(f"  data quality: {quality.get('grade', 'UNKNOWN')}")
             print(f"  trend:        {summary.get('trend', {}).get('classification', 'UNKNOWN')}")
             print(f"  regime:       {summary.get('regime', {}).get('classification', 'UNKNOWN')}")
+
+        # Phase 20: feed reliability (descriptive only; not a trading signal).
+        health = client.feed_health()
+        if isinstance(health, dict):
+            print("\nFeed health (reliability only):")
+            print(f"  status: {health.get('status', 'UNKNOWN')}")
+            print(f"  grade:  {health.get('quality', {}).get('grade', 'UNKNOWN')}")
+        quality = client.symbol_quality("XAUUSD", timeframe="M5", lookback=50)
+        if isinstance(quality, dict):
+            print(f"XAUUSD data quality: {quality.get('quality', {}).get('grade', 'UNKNOWN')}")
 
         return 0
 

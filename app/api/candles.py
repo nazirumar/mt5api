@@ -32,5 +32,9 @@ async def get_candles(
     ctx: AppContext = get_context(request)
     slot = await ctx.history_limiter.acquire(request)
     async with slot:
-        result = await asyncio.to_thread(ctx.candles.get_candles, symbol, timeframe, limit, start, end)
-    return ok(result)
+        result = await asyncio.to_thread(
+            ctx.history.retrieve, symbol, timeframe, limit, start, end
+        )
+    # Preserve the Phase 17 response contract exactly; cache metadata is
+    # available through the new /api/v1/history/candles/{symbol} endpoint.
+    return ok(result["result"])

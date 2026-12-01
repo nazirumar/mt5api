@@ -22,6 +22,12 @@ _KNOWN_ACTIONS = {
     "unsubscribe",
     "subscribe_candles",
     "unsubscribe_candles",
+    "subscribe_reliability",
+    "unsubscribe_reliability",
+    "subscribe_alerts",
+    "unsubscribe_alerts",
+    "subscribe_intelligence",
+    "unsubscribe_intelligence",
     "ping",
 }
 
@@ -308,7 +314,8 @@ async def market_stream(websocket: WebSocket) -> None:
             if action not in _KNOWN_ACTIONS:
                 await send_error(
                     "Unknown action; use subscribe, unsubscribe, subscribe_candles, "
-                    "unsubscribe_candles or ping",
+                    "unsubscribe_candles, subscribe_reliability, unsubscribe_reliability, "
+                    "subscribe_alerts, unsubscribe_alerts, subscribe_intelligence, unsubscribe_intelligence or ping",
                     "UNKNOWN_ACTION",
                 )
                 continue
@@ -356,6 +363,60 @@ async def market_stream(websocket: WebSocket) -> None:
                                 "data": {"candles": _pairs_payload(active)},
                             }
                         )
+                elif action == "subscribe_reliability":
+                    enabled = ctx.subscriptions.subscribe_reliability(client_id)
+                    await websocket.send_json(
+                        {
+                            "type": "reliability_subscribed",
+                            "data": {
+                                "enabled": enabled,
+                                "note": "Low-frequency feed reliability events are opt-in.",
+                            },
+                        }
+                    )
+                elif action == "unsubscribe_reliability":
+                    enabled = ctx.subscriptions.unsubscribe_reliability(client_id)
+                    await websocket.send_json(
+                        {
+                            "type": "reliability_unsubscribed",
+                            "data": {"enabled": enabled},
+                        }
+                    )
+                elif action == "subscribe_alerts":
+                    enabled = ctx.subscriptions.subscribe_alerts(client_id)
+                    await websocket.send_json(
+                        {
+                            "type": "alerts_subscribed",
+                            "data": {
+                                "enabled": enabled,
+                                "note": "Alert and notification events are opt-in and best-effort.",
+                            },
+                        }
+                    )
+                elif action == "unsubscribe_alerts":
+                    enabled = ctx.subscriptions.unsubscribe_alerts(client_id)
+                    await websocket.send_json(
+                        {
+                            "type": "alerts_unsubscribed",
+                            "data": {"enabled": enabled},
+                        }
+                    )
+                elif action == "subscribe_intelligence":
+                    enabled = ctx.subscriptions.subscribe_intelligence(client_id)
+                    await websocket.send_json(
+                        {
+                            "type": "intelligence_subscribed",
+                            "data": {"enabled": enabled, "note": "Market intelligence events are opt-in and read-only."},
+                        }
+                    )
+                elif action == "unsubscribe_intelligence":
+                    enabled = ctx.subscriptions.unsubscribe_intelligence(client_id)
+                    await websocket.send_json(
+                        {
+                            "type": "intelligence_unsubscribed",
+                            "data": {"enabled": enabled},
+                        }
+                    )
                 elif action == "ping":
                     await websocket.send_json(
                         {"type": "pong", "timestamp": timestamp_to_iso(time.time())}

@@ -24,6 +24,8 @@ A **local, read-only** market data API for MetaTrader 5. It exposes REST and Web
 - [API reference](#api-reference)
 - [Market context engine](#market-context-engine)
 - [Multi-timeframe snapshot](#multi-timeframe-snapshot)
+- [Historical cache and gap repair](#historical-cache-and-gap-repair)
+- [Market alerts and Telegram](#market-alerts-and-telegram)
 - [Client examples](#client-examples)
 - [Windows autostart](#windows-autostart)
 - [Diagnostics](#diagnostics)
@@ -48,6 +50,9 @@ A **local, read-only** market data API for MetaTrader 5. It exposes REST and Web
 - **Request IDs and structured JSON logs** with filterable local events.
 - **Health vs readiness** probes for liveness and authenticated MT5 readiness.
 - **Bounded history** with range caps, rate limiting, and concurrency limits.
+- **Persistent candle cache** with bounded SQLite storage, coverage metadata, and verified-MT5 corrections.
+- **Deterministic gap detection and bounded repair** with retries, cooldowns, and explicit unresolved states.
+- **Market alerts and Telegram notifications** with persistent alert rules, dedupe/cooldown, event history, and read-only delivery.
 - **Deterministic market context** for quote, trend, regime, momentum, volatility, price position, spread, candle structure, and session state.
 - **Multi-timeframe snapshot** with per-timeframe metadata, explicit failures, cross-timeframe alignment, and retrieval synchronization.
 - **User-level Windows autostart** with a 5-minute watchdog and battery-safe Task Scheduler settings.
@@ -85,6 +90,10 @@ Browser / curl / Python / Next.js
 | HistoryLimiter | Per-client rate limit and global concurrency cap |
 | MarketContextEngine | Deterministic, read-only snapshots from cached/live MT5 data |
 | SnapshotEngine | Bounded multi-timeframe coordination over the same Phase 18 data/analytics |
+| ReliabilityTracker | Bounded in-memory quote/candle/connection observations |
+| ReliabilityEngine | Deterministic feed health, quality, and reliability events (no MT5 calls) |
+| AlertEngine | Event-driven alert evaluation from existing collector events, no second MT5 poll |
+| NotificationDispatcher | Bounded Telegram/internal delivery with retries, rate limits, and history |
 | SQLite | Local operational/diagnostic records |
 | Caddy | Friendly local hostname; no public TLS or exposure |
 | Watchdog | Five-minute self-healing task for API, terminal and proxy |
@@ -245,6 +254,44 @@ All snapshot settings are additive and bounded for the low-resource Windows host
 | `SNAPSHOT_MIN_ALIGNED_TIMEFRAMES` | `2` | Minimum analyzable timeframes for alignment. |
 | `SNAPSHOT_ALIGNMENT_DOMINANT_RATIO` | `0.6` | Dominant-direction threshold for descriptive alignment. |
 
+### Data quality and feed reliability settings
+
+Phase 20 settings are additive and validated at startup. Full descriptions are in `.env.example` and `docs/PHASE_20_DATA_QUALITY_RELIABILITY.md`.
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `DQ_DEFAULT_TIMEFRAME` | `M5` | Default candle timeframe for quality requests. |
+| `DQ_MAX_LOOKBACK` | `200` | Hard ceiling for quality request lookback. |
+| `DQ_FRESHNESS_PROFILES` | symbol patterns | Symbol-aware stale:expired thresholds in seconds. |
+| `DQ_QUIET_FRESHNESS_MULTIPLIER` | `3` | Widens freshness windows outside active UTC windows. |
+| `DQ_WEEKEND_FRESHNESS_MULTIPLIER` | `8` | Widens freshness windows on weekends. |
+| `DQ_ACTIVE_UTC_WINDOWS` | `7-16,12-21` | Approximate, unverified active trading windows. |
+| `DQ_FROZEN_WINDOW_SECONDS` | `300` | Observation stall before frozen-feed detection. |
+| `DQ_FROZEN_MIN_OBSERVATIONS` | `4` | Minimum observations required for frozen checks. |
+| `DQ_QUALITY_WEIGHTS` | weighted checks | Transparent quality score weights. |
+| `DQ_EVENT_COOLDOWN_SECONDS` | `300` | Deduplication window for reliability events. |
+| `DQ_EVENT_RETENTION_HOURS` | `168` | Reliability event retention in SQLite. |
+
+### Historical cache and repair settings
+
+Phase 21 settings are additive and validated at startup. Back up `data/market_data.db` before upgrading. Full details are in `.env.example` and `docs/PHASE_21_HISTORICAL_CACHE_AND_GAP_REPAIR.md`.
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `HISTORY_CACHE_ENABLED` | `true` | Enable persistent OHLC cache and repair |
+| `HISTORY_CACHE_MAX_CANDLES_PER_SERIES` | `20000` | Per symbol/timeframe cap |
+| `HISTORY_CACHE_MAX_TOTAL_CANDLES` | `200000` | Total cache cap |
+| `HISTORY_CACHE_FRESHNESS_SECONDS` | `60` | Recent-cache freshness window |
+| `HISTORY_CACHE_RETENTION_DAYS` | `0` | `0` = never delete cached history automatically |
+| `HISTORY_FETCH_MAX_CANDLES` | `1000` | Maximum candles per MT5 fetch |
+| `HISTORY_FETCH_WAIT_SECONDS` | `5` | In-flight fetch dedupe wait |
+| `HISTORY_REPAIR_MAX_CANDLES` | `1000` | Maximum candles in one repair range |
+| `HISTORY_REPAIR_MAX_RETRIES` | `3` | Repair retry limit |
+| `HISTORY_REPAIR_RETRY_COOLDOWN_SECONDS` | `60` | Base retry cooldown |
+| `HISTORY_REPAIR_MAX_CONCURRENT` | `1` | Fixed repair worker count |
+| `HISTORY_REPAIR_QUEUE_MAX` | `64` | Bounded repair queue |
+| `HISTORY_GAP_SCAN_LIMIT` | `500` | Maximum candles scanned per gap check |
+
 ---
 
 ## Broker time and UTC
@@ -377,7 +424,16 @@ http://mt5.nazbeen.test          # with Caddy + hosts entry
 | `GET` | `/api/v1/market/sessions` | Key | Market session information |
 | `GET` | `/api/v1/market/context/{symbol}?timeframe=M5&lookback=100` | Key | Deterministic market context snapshot |
 | `GET` | `/api/v1/market/snapshot/{symbol}?timeframes=M15,H1,H4,D1&limit=100` | Key | Bounded multi-timeframe snapshot |
-| `GET` | `/api/v1/candles/{symbol}?timeframe=M5&limit=500` | Key | OHLC candles |
+| `GET` | `/api/v1/market/feed-health` | Key | Global feed reliability status |
+| `GET` | `/api/v1/market/quality/{symbol}?timeframe=M5&lookback=100` | Key | Per-symbol freshness/quality report |
+| `GET` | `/api/v1/market/reliability/events?limit=50` | Key | Deduplicated reliability transitions |
+| `GET` | `/api/v1/candles/{symbol}?timeframe=M5&limit=500` | Key | OHLC candles (compatibility response) |
+| `GET` | `/api/v1/history/candles/{symbol}?timeframe=M5` | Key | Candles plus cache metadata |
+| `GET` | `/api/v1/history/cache/coverage` | Key | Bounded per-series cache coverage |
+| `GET` | `/api/v1/history/cache/stats?dry_run=true` | Key | Cache/repair diagnostics |
+| `GET` | `/api/v1/history/gaps` | Key | Persisted gaps and repair status |
+| `POST` | `/api/v1/history/repair` | Key | Request bounded MT5-only repair |
+| `GET` | `/api/v1/history/repair/{job_id}` | Key | Sanitized repair job status |
 | `GET` | `/api/v1/ticks/{symbol}?start=2026-01-01T00:00:00Z` | Key | Tick history |
 | `GET` | `/api/v1/account` | Key | Read-only account diagnostics |
 | `WS` | `/ws/market` | First message | Live quotes and completed candles |
@@ -489,6 +545,114 @@ agreement among Phase 18 trend classifications and are not signals,
 probabilities, or forecasts. Full methodology, configuration, examples, and
 troubleshooting are in `docs/PHASE_19_MULTI_TIMEFRAME_SNAPSHOT.md`.
 
+### Data quality and feed reliability
+
+`GET /api/v1/market/feed-health` reports global feed reliability separately from
+terminal connectivity. `GET /api/v1/market/quality/{symbol}` reports bounded
+freshness, quote validity, candle integrity/gaps, spread, and a transparent
+data-quality score for one broker-native symbol. The reliability events endpoint
+exposes deduplicated transitions from the existing SQLite diagnostics table.
+All three endpoints are protected
+and add no MT5 connector or polling loop.
+
+```text
+GET /api/v1/market/feed-health
+GET /api/v1/market/quality/EURUSDm?timeframe=M5&lookback=100
+GET /api/v1/market/reliability/events?limit=50&severity=HIGH
+```
+
+Authenticated `/api/v1/ready` gains a `reliability` summary; public `/health`
+and `/status` field meanings remain unchanged. WebSocket clients may opt in to
+low-frequency reliability frames with `{"action": "subscribe_reliability"}`.
+Grades describe data usability only — never trading signals or predictions.
+Methodology, configuration, and troubleshooting are in
+`docs/PHASE_20_DATA_QUALITY_RELIABILITY.md`.
+
+---
+
+## Historical cache and gap repair
+
+Phase 21 adds a bounded SQLite cache of real MT5 OHLC candles, cache-first
+retrieval, deterministic gap classification, and a bounded repair queue. The
+compatibility endpoint keeps its original response shape; rich metadata is on
+the new history endpoint:
+
+```text
+GET /api/v1/candles/EURUSDm?timeframe=M5&limit=100       # unchanged schema
+GET /api/v1/history/candles/EURUSDm?timeframe=M5         # candles + metadata
+GET /api/v1/history/cache/coverage?symbol=EURUSDm
+GET /api/v1/history/cache/stats?dry_run=true
+GET /api/v1/history/gaps?status=PENDING
+POST /api/v1/history/repair
+GET /api/v1/history/repair/{job_id}
+```
+
+`POST /api/v1/history/repair` takes `symbol`, `timeframe`, `start`, and `end`
+(UTC ISO-8601) and creates a bounded job without blocking. Repair only stores
+candles actually returned by MT5; if the broker cannot supply them, the job
+becomes `UNRESOLVED` or `FAILED`. Weekend and configured quiet-window gaps are
+classified as expected, not reported as missing data. Coverage is always
+relative to the cached range, never the broker's entire history.
+
+`COMPLETE` coverage does not mean the broker has no older history; `0` retention
+days means cached history is never deleted automatically. Full methodology,
+migration steps, examples, and limits are in
+`docs/PHASE_21_HISTORICAL_CACHE_AND_GAP_REPAIR.md`.
+
+---
+
+## Market alerts and Telegram
+
+Phase 23 adds read-only market alerts and Telegram delivery on top of the
+existing shared collector. Alerts never place trades, never invent data, and
+never expose Telegram secrets.
+
+```text
+GET/POST/PATCH/DELETE /api/v1/alerts
+POST /api/v1/alerts/{id}/enable
+POST /api/v1/alerts/{id}/disable
+GET /api/v1/alerts/events
+GET /api/v1/alerts/health
+GET /api/v1/notifications/status
+GET /api/v1/notifications/history
+POST /api/v1/notifications/test
+WS actions: subscribe_alerts / unsubscribe_alerts
+```
+
+Configure in `.env` (keep `TELEGRAM_ENABLED=false` until configured):
+
+```dotenv
+TELEGRAM_ENABLED=false
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_DEFAULT_CHAT_ID=
+```
+
+See `docs/PHASE_23_MARKET_ALERTS_TELEGRAM.md` for full alert types, lifecycle,
+dedupe/cooldown behavior, security notes, and examples.
+
+## Market event intelligence (Phase 24, initial)
+
+Phase 24 adds a deterministic, read-only intelligence layer (no trading signals)
+on top of completed candle/history data and the shared collector.
+
+```text
+GET /api/v1/intelligence/health|config|stats
+GET /api/v1/market/events
+GET /api/v1/market/events/{event_id}
+GET /api/v1/market/events/latest/{symbol}
+GET /api/v1/market/structure/{symbol}
+GET /api/v1/market/fvg/{symbol}
+GET /api/v1/market/liquidity/{symbol}
+GET /api/v1/market/regime/{symbol}
+GET /api/v1/market/displacement/{symbol}
+WS actions: subscribe_intelligence / unsubscribe_intelligence
+```
+
+Initial detectors: structure pivots/BOS/state change, FVG detect/mitigate,
+displacement, regime change, equal highs/lows and basic sweeps. See
+`docs/PHASE_24_MARKET_EVENT_INTELLIGENCE.md` and
+`docs/PHASE_24_COMPLETION_REPORT.md` for scope, limits, and verification status.
+
 ---
 
 ## Client examples
@@ -504,6 +668,13 @@ curl.exe -s "$Base/api/v1/health"
 curl.exe -s -H $H "$Base/api/v1/quotes?symbols=EURUSD,XAUUSD"
 curl.exe -s -H $H "$Base/api/v1/candles/EURUSD?timeframe=M5&limit=100"
 curl.exe -s -H $H --get --data-urlencode "timeframes=M15,H1,H4,D1" --data-urlencode "limit=100" "$Base/api/v1/market/snapshot/XAUUSDm"
+curl.exe -s -H $H "$Base/api/v1/market/feed-health"
+curl.exe -s -H $H --get --data-urlencode "timeframe=M5" --data-urlencode "lookback=100" "$Base/api/v1/market/quality/EURUSDm"
+curl.exe -s -H $H --get --data-urlencode "limit=50" "$Base/api/v1/market/reliability/events"
+curl.exe -s -H $H "$Base/api/v1/history/candles/EURUSD?timeframe=M5"
+curl.exe -s -H $H "$Base/api/v1/history/cache/coverage?symbol=EURUSD"
+curl.exe -s -H $H "$Base/api/v1/history/gaps?status=PENDING"
+curl.exe -s -X POST -H $H -H "Content-Type: application/json" -d '{\"symbol\":\"EURUSD\",\"timeframe\":\"M5\",\"start\":\"2026-01-05T00:00:00Z\",\"end\":\"2026-01-05T06:00:00Z\"}' "$Base/api/v1/history/repair"
 curl.exe -s -H $H --get --data-urlencode "start=2026-01-01T00:00:00Z" "$Base/api/v1/ticks/EURUSD"
 ```
 
@@ -526,6 +697,9 @@ snapshot = client.market_snapshot(
     "XAUUSDm", timeframes="M15,H1,H4,D1", limit=100
 )
 print(snapshot["snapshot_status"], snapshot["alignment"]["classification"])
+
+history = client.history_candles("EURUSD", timeframe="M5", limit=100)
+print(history["metadata"]["data_source"], len(history["result"]["candles"]))
 ```
 
 ### Next.js
@@ -545,6 +719,8 @@ import {
   fetchQuotes,
   fetchMarketContext,
   fetchMarketSnapshot,
+  fetchHistoryCoverage,
+  fetchHistoricalCandles,
 } from "@/examples/nextjs_client";
 
 export async function GET() {
@@ -557,7 +733,9 @@ export async function GET() {
     timeframes: "M15,H1,H4,D1",
     limit: 100,
   });
-  return Response.json({ health, quotes, context, snapshot });
+  const coverage = await fetchHistoryCoverage({ symbol: "EURUSD" });
+  const history = await fetchHistoricalCandles("EURUSD", { timeframe: "M5" });
+  return Response.json({ health, quotes, context, snapshot, coverage, history });
 }
 ```
 
@@ -634,7 +812,7 @@ Tests use a fake MT5 module; no live broker account is required.
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-The suite covers REST endpoints, WebSockets, first-message auth, candle streams, authentication and rotation, request IDs, broker-clock conversion, history bounds, deterministic context analytics, multi-timeframe alignment/synchronization, mocked-MT5 snapshot scenarios, PowerShell script parsing, and CI/bootstrap metadata. GitHub Actions runs the same suite on Windows with Python 3.12 and 3.13. Tests use mocked MT5 only; they do not claim live broker verification.
+The suite covers REST endpoints, WebSockets, first-message auth, candle streams, authentication and rotation, request IDs, broker-clock conversion, history bounds, deterministic context analytics, multi-timeframe alignment/synchronization, mocked-MT5 snapshot scenarios, feed freshness/frozen-feed/candle-integrity/scoring checks, reliability REST and WebSocket opt-in behaviour, persistent candle cache, schema migration, dedupe, gap classification, bounded repair lifecycle, PowerShell script parsing, and CI/bootstrap metadata. GitHub Actions runs the same suite on Windows with Python 3.12 and 3.13. Tests use mocked MT5 and temporary SQLite databases only; they do not claim live broker verification.
 
 ---
 
@@ -646,15 +824,17 @@ mt5api/
 │   ├── api/          # REST routers and WebSocket endpoints
 │   ├── context/      # Phase 18 deterministic analytics and context engine
 │   ├── core/         # Security, lifecycle, request context, structured logging
-│   ├── database/     # SQLite models and repositories
+│   ├── database/     # SQLite models, repositories, additive migrations
+│   ├── history/      # Phase 21 cache, validation, gaps, bounded repair
 │   ├── mt5/          # Connection, symbols, quotes, candles, ticks, clock
+│   ├── reliability/  # Phase 20 freshness, candles, scoring, tracker, engine
 │   ├── schemas/      # Pydantic response models
 │   ├── services/     # Collector, caches, subscriptions, limiter, monitor
 │   └── snapshot/     # Phase 19 multi-timeframe coordination/alignment
 ├── .github/workflows/ci.yml
 ├── caddy/Caddyfile
 ├── data/
-├── docs/             # Phase 17/18/19 audits, plans, and methodology
+├── docs/             # Phase 17/18/19/20/21 audits, plans, and methodology
 ├── examples/         # Python, Next.js, and WebSocket clients
 ├── logs/
 ├── scripts/          # Install, autostart, domain, and diagnostic helpers

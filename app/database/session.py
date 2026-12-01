@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from .migrations import ensure_alerts_schema, ensure_history_schema, ensure_intelligence_schema
 from .models import Base
 
 
@@ -20,4 +21,13 @@ def create_database(settings: Any) -> dict[str, Any]:
         pool_pre_ping=True,
     )
     Base.metadata.create_all(engine)
-    return {"engine": engine, "session_factory": sessionmaker(bind=engine, expire_on_commit=False)}
+    history_migration = ensure_history_schema(engine)
+    alerts_migration = ensure_alerts_schema(engine)
+    intelligence_migration = ensure_intelligence_schema(engine)
+    return {
+        "engine": engine,
+        "session_factory": sessionmaker(bind=engine, expire_on_commit=False),
+        "history_schema": history_migration,
+        "alerts_schema": alerts_migration,
+        "intelligence_schema": intelligence_migration,
+    }

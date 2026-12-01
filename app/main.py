@@ -24,6 +24,7 @@ from .core.logging import configure_logging, get_logger
 from .database.repositories import record_event, recent_events
 from .database.session import create_database
 from .dependencies import AppContext, require_api_key
+from .history import HistoricalDataService
 from .mt5.account import AccountService
 from .mt5.candles import CandleService
 from .mt5.clock import BrokerClock
@@ -31,6 +32,10 @@ from .mt5.connection import MT5ConnectionManager
 from .mt5.quotes import QuoteService
 from .mt5.symbols import SymbolService
 from .mt5.ticks import TickService
+from .reliability import ReliabilityEngine, ReliabilityTracker
+from .reliability.common import settings_to_params
+from .alerts import AlertEngine
+from .intelligence import IntelligenceEngine
 from .services.cache import QuoteCache
 from .services.candle_cache import CandleCache
 from .services.connection_monitor import ConnectionMonitor
@@ -77,15 +82,54 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             max_clients=settings.WEBSOCKET_MAX_CLIENTS,
         )
         history_limiter = HistoryLimiter(settings)
+        history = HistoricalDataService(
+            settings,
+            candles,
+            database["session_factory"],
+            symbol_service=symbols,
+        )
+        reliability_params = settings_to_params(settings)
+        reliability_tracker = ReliabilityTracker(reliability_params)
         collector = MarketCollector(
             settings, manager, quotes, candles, symbols, cache, candle_cache,
-            subscriptions, database["session_factory"],
+            subscriptions, database["session_factory"], reliability_tracker,
+            history=history,
         )
-        monitor = ConnectionMonitor(settings, manager, collector)
+        monitor = ConnectionMonitor(settings, manager, collector, reliability_tracker)
         context_engine = MarketContextEngine(
-            settings, manager, symbols, quotes, candles, cache, clock
+            settings, manager, symbols, quotes, candles, cache, clock, history=history
         )
         snapshot_engine = SnapshotEngine(settings, context_engine)
+        reliability_engine = ReliabilityEngine(
+            settings,
+            reliability_tracker,
+            manager,
+            collector,
+            context_engine,
+            subscriptions,
+            database["session_factory"],
+        )
+        # Allow collector-driven connection events to flush reliability events.
+        collector.reliability_engine = reliability_engine
+        alert_engine = AlertEngine(
+            settings,
+            database["session_factory"],
+            symbol_service=symbols,
+            subscriptions=subscriptions,
+            history=history,
+            candle_cache=candle_cache,
+        )
+        collector.alert_engine = alert_engine
+        intelligence_engine = IntelligenceEngine(
+            settings,
+            database["session_factory"],
+            subscriptions=subscriptions,
+            history=history,
+            candle_cache=candle_cache,
+        )
+        intelligence_engine.alert_engine = alert_engine
+        intelligence_engine.symbol_service = symbols
+        collector.intelligence_engine = intelligence_engine
         context = AppContext(
             settings=settings,
             runtime=runtime,
@@ -94,6 +138,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             symbols=symbols,
             quotes=quotes,
             candles=candles,
+            history=history,
             ticks=TickService(manager, settings, clock),
             account=AccountService(manager, settings),
             cache=cache,
@@ -104,6 +149,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             history_limiter=history_limiter,
             context_engine=context_engine,
             snapshot_engine=snapshot_engine,
+            reliability_tracker=reliability_tracker,
+            reliability_engine=reliability_engine,
+            alert_engine=alert_engine,
+            intelligence_engine=intelligence_engine,
             database=database,
         )
         app.state.context = context
@@ -132,7 +181,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     database["session_factory"], "connection",
                     "MT5 initialization failed", level="WARNING",
                 )
+        # Seed the reliability tracker with the startup connection state so
+        # feed health is available even when background loops are disabled.
+        try:
+            reliability_tracker.record_connection(bool(initialized), "MT5 startup state")
+        except Exception:  # pragma: no cover - diagnostics are best-effort
+            pass
+        # Alert/intelligence engines load persisted state even in tests/background-off mode.
+        await alert_engine.start()
+        await intelligence_engine.start()
         if not settings.DISABLE_BACKGROUND:
+            await history.start()
             await collector.start()
             await monitor.start()
         try:
@@ -140,6 +199,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             await monitor.stop()
             await collector.stop()
+            await history.stop()
+            await alert_engine.stop()
+            await intelligence_engine.stop()
             await asyncio.to_thread(manager.shutdown)
             record_event(database["session_factory"], "shutdown", "API stopped")
             database["engine"].dispose()
@@ -157,7 +219,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.CORS_ORIGINS,
         allow_credentials=False,
-        allow_methods=["GET", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=[settings.API_KEY_HEADER, "Content-Type"],
     )
 
@@ -218,11 +280,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(request: Request, exc: RequestValidationError):
+        def _safe(value: Any) -> Any:
+            if isinstance(value, (str, int, float, bool)) or value is None:
+                return value
+            if isinstance(value, dict):
+                return {str(k): _safe(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple, set)):
+                return [_safe(v) for v in value]
+            return str(value)
+
         return JSONResponse(
             status_code=422,
             content={
                 "success": False,
-                "error": {"code": "VALIDATION_ERROR", "message": "Invalid request parameters", "details": exc.errors()},
+                "error": {
+                    "code": "VALIDATION_ERROR",
+                    "message": "Invalid request parameters",
+                    "details": _safe(exc.errors()),
+                },
                 "meta": {"request_id": get_request_id()},
             },
         )

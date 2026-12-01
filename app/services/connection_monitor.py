@@ -13,10 +13,17 @@ logger = get_logger("nazbeen_mt5.services.monitor")
 
 
 class ConnectionMonitor:
-    def __init__(self, settings: Any, manager: MT5ConnectionManager, collector: MarketCollector):
+    def __init__(
+        self,
+        settings: Any,
+        manager: MT5ConnectionManager,
+        collector: MarketCollector,
+        reliability_tracker: Any = None,
+    ):
         self.settings = settings
         self.manager = manager
         self.collector = collector
+        self.reliability_tracker = reliability_tracker
         self._task: asyncio.Task | None = None
         self._was_connected: bool | None = None
         self._reconnecting = False
@@ -53,6 +60,11 @@ class ConnectionMonitor:
                     self._was_connected = connected
                 if not connected and not self._reconnecting:
                     self._reconnecting = True
+                    if self.reliability_tracker is not None:
+                        try:
+                            self.reliability_tracker.record_reconnect_attempt()
+                        except Exception:  # pragma: no cover - diagnostics are best-effort
+                            pass
                     try:
                         await self.manager.reconnect_async()
                     finally:

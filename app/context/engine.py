@@ -33,6 +33,7 @@ class MarketContextEngine:
         candles: Any,
         cache: Any,
         clock: Any,
+        history: Any = None,
     ) -> None:
         self.settings = settings
         self.manager = manager
@@ -41,11 +42,16 @@ class MarketContextEngine:
         self.candles = candles
         self.cache = cache
         self.clock = clock
+        self.history = history
         self.params = analytics.settings_to_params(settings)
         self._cache_lock = threading.Lock()
         self._info_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._candle_cache: dict[tuple[str, str, int], tuple[float, list[dict[str, Any]]]] = {}
         self._key_locks: dict[Any, threading.Lock] = {}
+        # Phase 21 retrieval diagnostics consumed by snapshot warnings. The
+        # history cache normalizes duplicates/order before this engine sees the
+        # series, so preserving the metadata keeps Phase 19 warnings intact.
+        self.last_history_metadata: dict[str, Any] = {}
 
     def _param(self, name: str) -> Any:
         return self.params.get(name, analytics.DEFAULT_PARAMS.get(name))
@@ -146,6 +152,7 @@ class MarketContextEngine:
     def _series(self, symbol: str, timeframe: str, lookback: int, info: dict[str, Any]) -> list[dict[str, Any]]:
         key = (symbol, timeframe, lookback)
         ttl = float(self._param("CONTEXT_CANDLE_CACHE_SECONDS") or 30.0)
+        self.last_history_metadata = {}
         cached = self._candle_cache.get(key)
         if cached and time.monotonic() - cached[0] < ttl:
             return [dict(item) for item in cached[1]]
@@ -154,8 +161,25 @@ class MarketContextEngine:
             cached = self._candle_cache.get(key)
             if cached and time.monotonic() - cached[0] < ttl:
                 return [dict(item) for item in cached[1]]
-            result = self.candles.get_candles(symbol, timeframe, limit=lookback, info=info)
-            series = [dict(item) for item in result.get("candles", [])]
+            series: list[dict[str, Any]]
+            if self.history is not None:
+                # Phase 21 cache reuse. If history retrieval fails, fall back to
+                # the original CandleService path so Phase 18/19 behavior is
+                # preserved and no caller sees a new failure mode.
+                try:
+                    retrieved = self.history.retrieve(
+                        symbol, timeframe, limit=lookback, info=info
+                    )
+                    self.last_history_metadata = dict(retrieved.get("metadata") or {})
+                    series = [dict(item) for item in retrieved["result"].get("candles", [])]
+                except Exception:
+                    result = self.candles.get_candles(
+                        symbol, timeframe, limit=lookback, info=info
+                    )
+                    series = [dict(item) for item in result.get("candles", [])]
+            else:
+                result = self.candles.get_candles(symbol, timeframe, limit=lookback, info=info)
+                series = [dict(item) for item in result.get("candles", [])]
             self._candle_cache[key] = (time.monotonic(), series)
             return [dict(item) for item in series]
 

@@ -42,6 +42,59 @@ def _csv(value: Any) -> list[str]:
     return [item.strip() for item in str(value or "").split(",") if item.strip()]
 
 
+def _parse_freshness_profiles(value: Any) -> dict[str, tuple[float, float]]:
+    """Parse ``PATTERN=stale_seconds:expired_seconds`` entries."""
+    result: dict[str, tuple[float, float]] = {}
+    for item in _csv(value):
+        pattern, separator, span = item.partition("=")
+        stale_text, colon, expired_text = span.partition(":")
+        if not separator or not colon or not pattern.strip():
+            raise ValueError(f"Invalid DQ_FRESHNESS_PROFILES entry: {item}")
+        stale, expired = float(stale_text), float(expired_text)
+        if stale <= 0 or expired <= stale:
+            raise ValueError(f"Invalid freshness window in entry: {item}")
+        result[pattern.strip().upper()] = (stale, expired)
+    if "DEFAULT" not in result:
+        raise ValueError("DQ_FRESHNESS_PROFILES must include DEFAULT")
+    return result
+
+
+def _parse_hour_windows(value: Any) -> list[tuple[int, int]]:
+    """Parse ``start-end`` UTC hour windows; end is exclusive and may wrap."""
+    windows: list[tuple[int, int]] = []
+    for item in _csv(value):
+        start_text, separator, end_text = item.partition("-")
+        if not separator:
+            raise ValueError(f"Invalid UTC hour window: {item}")
+        try:
+            start, end = int(start_text.strip()), int(end_text.strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid UTC hour window: {item}") from exc
+        if not (0 <= start <= 23 and 0 <= end <= 23):
+            raise ValueError(f"UTC hour window out of range: {item}")
+        windows.append((start, end))
+    return windows
+
+
+def _parse_quality_weights(value: Any) -> dict[str, float]:
+    """Parse ``check=weight`` entries used by the reliability score."""
+    weights: dict[str, float] = {}
+    for item in _csv(value):
+        name, separator, weight_text = item.partition("=")
+        if not separator or not name.strip():
+            raise ValueError(f"Invalid DQ_QUALITY_WEIGHTS entry: {item}")
+        try:
+            weight = float(weight_text)
+        except ValueError as exc:
+            raise ValueError(f"Invalid quality weight: {item}") from exc
+        if weight <= 0:
+            raise ValueError(f"Quality weight must be positive: {item}")
+        weights[name.strip()] = weight
+    if not weights:
+        raise ValueError("DQ_QUALITY_WEIGHTS must not be empty")
+    return weights
+
+
 class Settings(BaseModel):
     """Validated application settings.
 
@@ -155,6 +208,94 @@ class Settings(BaseModel):
     SNAPSHOT_ALIGNMENT_DOMINANT_RATIO: float = Field(default=0.6, ge=0.5, le=1.0)
     SNAPSHOT_CONFLICT_REVERSALS: int = Field(default=1, ge=1, le=20)
 
+    # Phase 20: deterministic feed reliability. Observations come from the
+    # existing collector; these values bound memory, event volume and sensitivity.
+    DQ_DEFAULT_TIMEFRAME: str = "M5"
+    DQ_MAX_LOOKBACK: int = Field(default=200, ge=10, le=2000)
+    DQ_FRESHNESS_PROFILES: str = (
+        "DEFAULT=30:90,EUR*=20:60,GBP*=20:60,USD*=20:60,"
+        "XAU*=90:300,XAG*=90:300,BTC*=300:900"
+    )
+    DQ_QUIET_FRESHNESS_MULTIPLIER: float = Field(default=3.0, ge=1.0, le=100.0)
+    DQ_WEEKEND_FRESHNESS_MULTIPLIER: float = Field(default=8.0, ge=1.0, le=100.0)
+    DQ_ACTIVE_UTC_WINDOWS: str = "7-16,12-21"
+    DQ_FUTURE_TOLERANCE_SECONDS: float = Field(default=10.0, ge=0.0, le=3600.0)
+    DQ_FROZEN_WINDOW_SECONDS: float = Field(default=300.0, ge=30.0, le=86400.0)
+    DQ_FROZEN_MIN_OBSERVATIONS: int = Field(default=4, ge=2, le=100)
+    DQ_FROZEN_ALL_SYMBOLS_RATIO: float = Field(default=0.8, ge=0.1, le=1.0)
+    DQ_CANDLE_GAP_TOLERANCE_SECONDS: float = Field(default=0.0, ge=0.0, le=86400.0)
+    DQ_GAP_LOW_MULTIPLIER: float = Field(default=1.0, gt=0.0, le=100.0)
+    DQ_GAP_MEDIUM_MULTIPLIER: float = Field(default=2.0, gt=0.0, le=100.0)
+    DQ_GAP_HIGH_MULTIPLIER: float = Field(default=5.0, gt=0.0, le=100.0)
+    DQ_PRICE_JUMP_MIN_PCT: float = Field(default=0.5, gt=0.0, le=100.0)
+    DQ_PRICE_JUMP_ATR_MULTIPLIER: float = Field(default=5.0, gt=0.0, le=1000.0)
+    DQ_SPREAD_WINDOW: int = Field(default=50, ge=2, le=1000)
+    DQ_MAX_OBSERVATIONS_PER_SYMBOL: int = Field(default=240, ge=10, le=5000)
+    DQ_MAX_TRACKED_SYMBOLS: int = Field(default=100, ge=5, le=1000)
+    DQ_EVENT_COOLDOWN_SECONDS: float = Field(default=300.0, ge=0.0, le=86400.0)
+    DQ_EVENT_RETENTION_HOURS: int = Field(default=168, ge=1, le=8760)
+    DQ_MAX_EVENT_QUERY_LIMIT: int = Field(default=200, ge=1, le=2000)
+    DQ_QUALITY_WEIGHTS: str = (
+        "mt5_connected=15,quote_available=15,quote_fresh=15,quote_valid=10,"
+        "candle_integrity=15,candle_continuity=10,timestamp_valid=10,"
+        "spread_available=5,feed_activity=5"
+    )
+
+    # Phase 21: persistent historical candle cache and bounded gap repair.
+    # Storage is opt-out, retention is opt-in, and all repair work is capped.
+    HISTORY_CACHE_ENABLED: bool = True
+    HISTORY_CACHE_MAX_CANDLES_PER_SERIES: int = Field(default=20_000, ge=100, le=200_000)
+    HISTORY_CACHE_MAX_TOTAL_CANDLES: int = Field(default=200_000, ge=1_000, le=2_000_000)
+    HISTORY_CACHE_FRESHNESS_SECONDS: int = Field(default=60, ge=1, le=86_400)
+    HISTORY_CACHE_RETENTION_DAYS: int = Field(default=0, ge=0, le=3_650)
+    HISTORY_FETCH_MAX_CANDLES: int = Field(default=1_000, ge=10, le=5_000)
+    HISTORY_FETCH_WAIT_SECONDS: float = Field(default=5.0, ge=0.1, le=60.0)
+    HISTORY_REPAIR_MAX_CANDLES: int = Field(default=1_000, ge=10, le=5_000)
+    HISTORY_REPAIR_MAX_RETRIES: int = Field(default=3, ge=0, le=10)
+    HISTORY_REPAIR_RETRY_COOLDOWN_SECONDS: int = Field(default=60, ge=0, le=86_400)
+    HISTORY_REPAIR_MAX_CONCURRENT: int = Field(default=1, ge=1, le=8)
+    HISTORY_REPAIR_QUEUE_MAX: int = Field(default=64, ge=1, le=1_000)
+    HISTORY_GAP_SCAN_LIMIT: int = Field(default=500, ge=50, le=5_000)
+
+    # Phase 23: market alerts and Telegram delivery. Read-only, local-first,
+    # bounded, and secret-safe. Telegram is disabled by default.
+    ALERTS_ENABLED: bool = True
+    ALERTS_EVALUATION_ENABLED: bool = True
+    ALERTS_MAX_ACTIVE: int = Field(default=500, ge=1, le=10_000)
+    ALERTS_EVENT_RETENTION_DAYS: int = Field(default=30, ge=1, le=3650)
+    ALERTS_NOTIFICATION_RETENTION_DAYS: int = Field(default=30, ge=1, le=3650)
+    ALERTS_DISPATCH_QUEUE_MAX: int = Field(default=500, ge=10, le=10_000)
+    ALERTS_EVAL_QUEUE_MAX: int = Field(default=1_000, ge=10, le=20_000)
+    ALERTS_COOLDOWN_DEFAULT_SECONDS: int = Field(default=0, ge=0, le=86_400)
+    ALERTS_COOLDOWN_MAX_SECONDS: int = Field(default=86_400, ge=0, le=604_800)
+    ALERTS_MAX_PER_SYMBOL: int = Field(default=100, ge=1, le=5_000)
+    TELEGRAM_ENABLED: bool = False
+    TELEGRAM_BOT_TOKEN: str = ""
+    TELEGRAM_DEFAULT_CHAT_ID: str = ""
+    TELEGRAM_TIMEOUT_SECONDS: float = Field(default=10.0, gt=0, le=120.0)
+    TELEGRAM_MAX_RETRIES: int = Field(default=3, ge=0, le=10)
+    TELEGRAM_RETRY_BASE_SECONDS: float = Field(default=1.0, gt=0, le=60.0)
+    TELEGRAM_RETRY_MAX_SECONDS: float = Field(default=30.0, gt=0, le=300.0)
+    TELEGRAM_RATE_LIMIT_PER_MINUTE: int = Field(default=20, ge=1, le=120)
+
+    # Phase 24: deterministic market event intelligence (read-only, no signals).
+    INTELLIGENCE_ENABLED: bool = True
+    INTELLIGENCE_EVALUATION_ENABLED: bool = True
+    INTELLIGENCE_DEFAULT_TIMEFRAMES: str = "M5,M15,H1,H4"
+    INTELLIGENCE_MAX_TIMEFRAMES: int = Field(default=8, ge=1, le=20)
+    INTELLIGENCE_MAX_LOOKBACK_CANDLES: int = Field(default=300, ge=50, le=5_000)
+    INTELLIGENCE_MAX_EVENTS_PER_QUERY: int = Field(default=200, ge=1, le=2_000)
+    INTELLIGENCE_EVENT_RETENTION_DAYS: int = Field(default=30, ge=1, le=365)
+    INTELLIGENCE_DEDUPE_SECONDS: int = Field(default=300, ge=0, le=86_400)
+    INTELLIGENCE_SWING_LEFT: int = Field(default=3, ge=1, le=20)
+    INTELLIGENCE_SWING_RIGHT: int = Field(default=3, ge=1, le=20)
+    INTELLIGENCE_BOS_METHOD: str = "close"  # close|wick
+    INTELLIGENCE_EQUAL_TOLERANCE_POINTS: float = Field(default=10.0, ge=0.0, le=10_000.0)
+    INTELLIGENCE_FVG_MIN_POINTS: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
+    INTELLIGENCE_DISPLACEMENT_ATR_MULTIPLIER: float = Field(default=1.5, gt=0.0, le=20.0)
+    INTELLIGENCE_SESSION_TIMEZONE: str = "UTC"
+    INTELLIGENCE_MAX_ZONES_PER_SYMBOL_TF: int = Field(default=200, ge=10, le=5_000)
+
     DATABASE_URL: str = "sqlite:///./data/market_data.db"
     LOG_LEVEL: str = "INFO"
     LOG_DIR: str = "logs"
@@ -225,6 +366,39 @@ class Settings(BaseModel):
             raise ValueError("Candle freshness multipliers must be non-decreasing")
         if self.SNAPSHOT_MIN_ALIGNED_TIMEFRAMES > self.SNAPSHOT_MAX_TIMEFRAMES:
             raise ValueError("SNAPSHOT_MIN_ALIGNED_TIMEFRAMES must be <= SNAPSHOT_MAX_TIMEFRAMES")
+        if self.DQ_DEFAULT_TIMEFRAME not in {
+            "M1", "M2", "M3", "M4", "M5", "M6", "M10", "M12", "M15", "M20", "M30",
+            "H1", "H2", "H3", "H4", "H6", "H8", "H12", "D1", "W1", "MN1",
+        }:
+            raise ValueError("DQ_DEFAULT_TIMEFRAME is not a supported MT5 timeframe")
+        if self.DQ_MAX_LOOKBACK > self.CONTEXT_MAX_LOOKBACK:
+            raise ValueError("DQ_MAX_LOOKBACK must be <= CONTEXT_MAX_LOOKBACK")
+        _parse_freshness_profiles(self.DQ_FRESHNESS_PROFILES)
+        _parse_hour_windows(self.DQ_ACTIVE_UTC_WINDOWS)
+        _parse_quality_weights(self.DQ_QUALITY_WEIGHTS)
+        if not (
+            self.DQ_GAP_LOW_MULTIPLIER < self.DQ_GAP_MEDIUM_MULTIPLIER
+            < self.DQ_GAP_HIGH_MULTIPLIER
+        ):
+            raise ValueError("Candle gap severity multipliers must be strictly increasing")
+        if self.DQ_QUIET_FRESHNESS_MULTIPLIER > self.DQ_WEEKEND_FRESHNESS_MULTIPLIER:
+            raise ValueError("DQ_QUIET_FRESHNESS_MULTIPLIER must be <= DQ_WEEKEND_FRESHNESS_MULTIPLIER")
+        if self.HISTORY_FETCH_MAX_CANDLES > self.MAX_CANDLE_LIMIT:
+            raise ValueError("HISTORY_FETCH_MAX_CANDLES must be <= MAX_CANDLE_LIMIT")
+        if self.HISTORY_REPAIR_MAX_CANDLES > self.HISTORY_FETCH_MAX_CANDLES:
+            raise ValueError("HISTORY_REPAIR_MAX_CANDLES must be <= HISTORY_FETCH_MAX_CANDLES")
+        if self.HISTORY_CACHE_MAX_CANDLES_PER_SERIES > self.HISTORY_CACHE_MAX_TOTAL_CANDLES:
+            raise ValueError(
+                "HISTORY_CACHE_MAX_CANDLES_PER_SERIES must be <= HISTORY_CACHE_MAX_TOTAL_CANDLES"
+            )
+        if self.HISTORY_REPAIR_MAX_CONCURRENT > self.HISTORY_REPAIR_QUEUE_MAX:
+            raise ValueError("HISTORY_REPAIR_MAX_CONCURRENT must be <= HISTORY_REPAIR_QUEUE_MAX")
+        if self.TELEGRAM_RETRY_MAX_SECONDS < self.TELEGRAM_RETRY_BASE_SECONDS:
+            raise ValueError("TELEGRAM_RETRY_MAX_SECONDS must be >= TELEGRAM_RETRY_BASE_SECONDS")
+        if self.ALERTS_COOLDOWN_DEFAULT_SECONDS > self.ALERTS_COOLDOWN_MAX_SECONDS:
+            raise ValueError("ALERTS_COOLDOWN_DEFAULT_SECONDS must be <= ALERTS_COOLDOWN_MAX_SECONDS")
+        if self.INTELLIGENCE_BOS_METHOD not in {"close", "wick"}:
+            raise ValueError("INTELLIGENCE_BOS_METHOD must be close or wick")
         if self.MT5_SERVER_TIMEZONE and self.MT5_SERVER_UTC_OFFSET_MINUTES is not None:
             raise ValueError(
                 "Set only one of MT5_SERVER_TIMEZONE or MT5_SERVER_UTC_OFFSET_MINUTES"
@@ -262,6 +436,18 @@ class Settings(BaseModel):
         path = Path(self.LOG_DIR)
         return path if path.is_absolute() else PROJECT_ROOT / path
 
+    @property
+    def freshness_profiles(self) -> dict[str, tuple[float, float]]:
+        return _parse_freshness_profiles(self.DQ_FRESHNESS_PROFILES)
+
+    @property
+    def active_utc_windows(self) -> list[tuple[int, int]]:
+        return _parse_hour_windows(self.DQ_ACTIVE_UTC_WINDOWS)
+
+    @property
+    def quality_weights(self) -> dict[str, float]:
+        return _parse_quality_weights(self.DQ_QUALITY_WEIGHTS)
+
     def public_summary(self) -> dict[str, Any]:
         """Safe settings snapshot (never includes credentials or API keys)."""
         return {
@@ -273,9 +459,17 @@ class Settings(BaseModel):
             "local_domain": self.LOCAL_DOMAIN,
             "enable_caddy": self.ENABLE_CADDY,
             "market_poll_interval": self.MARKET_POLL_INTERVAL,
+            "history_cache_enabled": self.HISTORY_CACHE_ENABLED,
+            "history_cache_retention_days": self.HISTORY_CACHE_RETENTION_DAYS,
             "watched_symbols": self.WATCHED_SYMBOLS,
             "mt5_server_timezone": self.MT5_SERVER_TIMEZONE or None,
             "mt5_server_utc_offset_minutes": self.MT5_SERVER_UTC_OFFSET_MINUTES,
+            "alerts_enabled": self.ALERTS_ENABLED,
+            "alerts_evaluation_enabled": self.ALERTS_EVALUATION_ENABLED,
+            "telegram_enabled": self.TELEGRAM_ENABLED,
+            "telegram_configured": bool(self.TELEGRAM_BOT_TOKEN and self.TELEGRAM_DEFAULT_CHAT_ID),
+            "intelligence_enabled": self.INTELLIGENCE_ENABLED,
+            "intelligence_evaluation_enabled": self.INTELLIGENCE_EVALUATION_ENABLED,
         }
 
 

@@ -214,9 +214,18 @@ class SnapshotEngine:
             try:
                 raw_series = self.context_engine.series(info["symbol"], timeframe, wanted_limit, info)
                 series, duplicates, reordered = self._normalize_series(raw_series)
-                if duplicates:
-                    warnings.append(f"{timeframe}: {duplicates} duplicate candle timestamp(s) removed.")
-                if reordered:
+                # Phase 21 retrieval normalizes duplicates/order before the
+                # snapshot engine receives the series. Preserve the original
+                # observations as warnings so Phase 19 diagnostics remain intact.
+                history_metadata = dict(
+                    getattr(self.context_engine, "last_history_metadata", {}) or {}
+                )
+                history_duplicates = int(history_metadata.get("duplicate_candles") or 0)
+                history_reordered = bool(history_metadata.get("candles_reordered"))
+                if duplicates or history_duplicates:
+                    count = duplicates or history_duplicates
+                    warnings.append(f"{timeframe}: {count} duplicate candle timestamp(s) removed.")
+                if reordered or history_reordered:
                     warnings.append(f"{timeframe}: candles were returned out of order and were sorted chronologically.")
 
                 latest = series[-1] if series else None

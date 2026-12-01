@@ -95,6 +95,7 @@ async def ready(request: Request) -> dict[str, Any]:
             },
             "data_freshness": freshness,
             "last_successful_tick": last_tick,
+            "reliability": ctx.reliability_engine.reliability_summary(),
         }
     )
 

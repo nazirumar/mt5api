@@ -20,6 +20,9 @@ class Client:
     connected_at: float = field(default_factory=time.monotonic)
     last_seen: float = field(default_factory=time.monotonic)
     authenticated: bool = False
+    reliability: bool = False
+    alerts: bool = False
+    intelligence: bool = False
 
 
 class SubscriptionManager:
@@ -97,6 +100,79 @@ class SubscriptionManager:
         client.last_seen = time.monotonic()
         return sorted(client.candles)
 
+    def subscribe_reliability(self, client_id: int) -> bool:
+        """Opt in to low-frequency reliability event frames."""
+        client = self._clients.get(client_id)
+        if not client:
+            return False
+        client.reliability = True
+        client.last_seen = time.monotonic()
+        return True
+
+    def unsubscribe_reliability(self, client_id: int) -> bool:
+        """Opt out of reliability event frames."""
+        client = self._clients.get(client_id)
+        if not client:
+            return False
+        client.reliability = False
+        client.last_seen = time.monotonic()
+        return True
+
+    def has_reliability_subscribers(self) -> bool:
+        return any(client.reliability and client.authenticated for client in self._clients.values())
+
+    def publish_reliability(self, message: dict[str, Any]) -> None:
+        """Publish only to authenticated clients that explicitly opted in."""
+        for client in list(self._clients.values()):
+            if client.reliability and client.authenticated:
+                self._enqueue(client, message)
+
+    def subscribe_alerts(self, client_id: int) -> bool:
+        client = self._clients.get(client_id)
+        if not client:
+            return False
+        client.alerts = True
+        client.last_seen = time.monotonic()
+        return True
+
+    def unsubscribe_alerts(self, client_id: int) -> bool:
+        client = self._clients.get(client_id)
+        if not client:
+            return False
+        client.alerts = False
+        client.last_seen = time.monotonic()
+        return True
+
+    def has_alert_subscribers(self) -> bool:
+        return any(client.alerts and client.authenticated for client in self._clients.values())
+
+    def publish_alert_event(self, message: dict[str, Any]) -> None:
+        """Publish alert/notification events to authenticated opt-in clients."""
+        for client in list(self._clients.values()):
+            if client.alerts and client.authenticated:
+                self._enqueue(client, message)
+
+    def subscribe_intelligence(self, client_id: int) -> bool:
+        client = self._clients.get(client_id)
+        if not client:
+            return False
+        client.intelligence = True
+        client.last_seen = time.monotonic()
+        return True
+
+    def unsubscribe_intelligence(self, client_id: int) -> bool:
+        client = self._clients.get(client_id)
+        if not client:
+            return False
+        client.intelligence = False
+        client.last_seen = time.monotonic()
+        return True
+
+    def publish_intelligence_event(self, message: dict[str, Any]) -> None:
+        for client in list(self._clients.values()):
+            if client.intelligence and client.authenticated:
+                self._enqueue(client, message)
+
     def disconnect(self, client_id: int) -> None:
         self._clients.pop(client_id, None)
 
@@ -147,6 +223,9 @@ class SubscriptionManager:
                 ],
                 "connected_seconds": round(time.monotonic() - client.connected_at, 1),
                 "idle_seconds": round(time.monotonic() - client.last_seen, 1),
+                "reliability": client.reliability,
+                "alerts": client.alerts,
+                "intelligence": client.intelligence,
             }
             for client in self._clients.values()
         ]

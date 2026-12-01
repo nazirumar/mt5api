@@ -71,6 +71,21 @@ def recent_events(
         return []
 
 
+def prune_events(session_factory: Any, retention_hours: int, kind: str | None = None) -> int:
+    """Delete old diagnostic events; returns the number removed when available."""
+    try:
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=int(retention_hours))
+        with session_factory() as session:
+            statement = delete(ServiceEvent).where(ServiceEvent.timestamp < cutoff)
+            if kind:
+                statement = statement.where(ServiceEvent.kind == kind)
+            result = session.execute(statement)
+            session.commit()
+            return int(getattr(result, "rowcount", 0) or 0)
+    except Exception:  # pragma: no cover - diagnostics must never break the API
+        return 0
+
+
 def upsert_symbol(session_factory: Any, symbol: dict[str, Any]) -> None:
     try:
         with session_factory() as session:

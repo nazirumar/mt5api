@@ -33,6 +33,8 @@ class MarketCollector:
         candle_cache: CandleCache,
         subscriptions: SubscriptionManager,
         session_factory: Any,
+        reliability_tracker: Any = None,
+        history: Any = None,
     ):
         self.settings = settings
         self.manager = manager
@@ -43,6 +45,10 @@ class MarketCollector:
         self.candle_cache = candle_cache
         self.subscriptions = subscriptions
         self.session_factory = session_factory
+        self.reliability_tracker = reliability_tracker
+        self.history = history
+        self.alert_engine = None
+        self.intelligence_engine = None
         self._task: asyncio.Task | None = None
         self._default_symbols: list[str] = []
         self._poll_count = 0
@@ -129,10 +135,20 @@ class MarketCollector:
                 errors += 1
                 failed.append(f"{quote['symbol']}={status}")
             self.cache.set(quote)
+            if self.reliability_tracker is not None:
+                try:
+                    self.reliability_tracker.record_quote(quote["symbol"], quote)
+                except Exception:  # pragma: no cover - diagnostics are best-effort
+                    pass
             if self.subscriptions.has_subscribers(quote["symbol"]):
                 self.subscriptions.publish(
                     quote["symbol"], {"type": "quote", "data": quote}
                 )
+        if self.alert_engine is not None and hasattr(self.alert_engine, "on_quotes"):
+            try:
+                await self.alert_engine.on_quotes(quotes)
+            except Exception:  # pragma: no cover - alerts must not break feed
+                logger.debug("Alert quote evaluation failed", exc_info=True)
         if errors:
             self._last_error = (
                 f"{errors}/{len(quotes)} quote(s) unavailable: {', '.join(failed[:5])}"
@@ -186,6 +202,20 @@ class MarketCollector:
                 self._last_candle_epoch[key] = epoch
                 self._last_candle_bucket[key] = bucket
                 self.candle_cache.set(symbol, timeframe, candle)
+                if self.reliability_tracker is not None:
+                    try:
+                        self.reliability_tracker.record_candle(symbol, timeframe, candle)
+                    except Exception:  # pragma: no cover - diagnostics are best-effort
+                        pass
+                if self.history is not None:
+                    # Incremental persistent update from the existing stream
+                    # observation. No second poll or MT5 call is introduced.
+                    try:
+                        await asyncio.to_thread(
+                            self.history.store_stream_candle, symbol, timeframe, candle
+                        )
+                    except Exception:  # pragma: no cover - diagnostics are best-effort
+                        pass
                 self._candle_events += 1
                 self.subscriptions.publish_candle(
                     symbol,
@@ -199,6 +229,16 @@ class MarketCollector:
                         },
                     },
                 )
+                if self.alert_engine is not None and hasattr(self.alert_engine, "on_candle"):
+                    try:
+                        await self.alert_engine.on_candle(symbol, timeframe, candle)
+                    except Exception:  # pragma: no cover - alerts must not break feed
+                        logger.debug("Alert candle evaluation failed", exc_info=True)
+                if self.intelligence_engine is not None and hasattr(self.intelligence_engine, "on_candle"):
+                    try:
+                        await self.intelligence_engine.on_candle(symbol, timeframe, candle)
+                    except Exception:  # pragma: no cover - intelligence must not break feed
+                        logger.debug("Intelligence candle evaluation failed", exc_info=True)
             except Exception as exc:
                 logger.debug("Candle stream poll failed for %s/%s: %s", symbol, timeframe, exc)
 
@@ -210,10 +250,25 @@ class MarketCollector:
                 await self._poll_quotes()
                 self._poll_count += 1
                 self._last_poll_at = timestamp_to_iso(time.time())
+                if self.reliability_tracker is not None:
+                    try:
+                        self.reliability_tracker.record_collector_poll(
+                            self._last_error is None, self._last_error
+                        )
+                    except Exception:  # pragma: no cover - diagnostics are best-effort
+                        pass
                 await self._poll_candles()
                 if self._poll_count % 60 == 0:
                     for client_id in self.subscriptions.cleanup_stale():
                         logger.info("Removed stale WebSocket client %s", client_id)
+                    # Reuse the existing maintenance tick for reliability
+                    # lifecycle evaluation; no second polling loop is started.
+                    engine = getattr(self, "reliability_engine", None)
+                    if engine is not None:
+                        try:
+                            await asyncio.to_thread(engine.evaluate)
+                        except Exception:  # pragma: no cover - best-effort diagnostics
+                            pass
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -224,6 +279,22 @@ class MarketCollector:
             await asyncio.sleep(max(0.01, self.settings.MARKET_POLL_INTERVAL - elapsed))
 
     async def on_connection_event(self, connected: bool, message: str) -> None:
+        if self.reliability_tracker is not None:
+            try:
+                event = self.reliability_tracker.record_connection(connected, message)
+                # Persist transition events through the engine when available.
+                if event is not None and hasattr(self, "reliability_engine"):
+                    await asyncio.to_thread(self.reliability_engine.flush_events)
+            except Exception:  # pragma: no cover - diagnostics are best-effort
+                pass
+        if self.alert_engine is not None and hasattr(self.alert_engine, "on_feed_event"):
+            try:
+                await self.alert_engine.on_feed_event(
+                    "mt5_connected" if connected else "mt5_disconnected",
+                    {"connected": connected, "message": message},
+                )
+            except Exception:  # pragma: no cover
+                pass
         # SQLite writes must not block the event loop.
         await asyncio.to_thread(
             record_event,

@@ -21,6 +21,7 @@ class AppContext:
     symbols: Any
     quotes: Any
     candles: Any
+    history: Any
     ticks: Any
     account: Any
     cache: Any
@@ -31,6 +32,10 @@ class AppContext:
     history_limiter: Any
     context_engine: Any
     snapshot_engine: Any
+    reliability_tracker: Any
+    reliability_engine: Any
+    alert_engine: Any
+    intelligence_engine: Any
     database: dict[str, Any]
 
 
